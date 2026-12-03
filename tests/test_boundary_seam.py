@@ -112,3 +112,29 @@ def test_exposure_step_requires_matching_tiles_and_preserves_frame_times():
     assert correct_exposure_ramp(exposure_reference(previous), unrelated, overlap) == (None, None)
     assert correct_exposure_ramp(exposure_reference(previous), previous.repeat(4, 1, 1, 1),
                                  overlap) == (None, None)
+
+
+def test_same_time_offset_requires_both_overlap_pairs_to_agree():
+    from h3ezstudio.seam import _overlap_translation
+    tex = torch.rand(2, 48, 96, generator=torch.Generator().manual_seed(32))
+    shifted = torch.roll(tex, -2, dims=2)
+    dx, dy = _overlap_translation(torch.cat([tex, shifted]))
+    assert abs(dx + 2) < .1 and abs(dy) < .1
+    shifted[0] = tex[0]
+    assert _overlap_translation(torch.cat([tex, shifted])) == (0., 0.)
+
+
+def test_verified_decoder_flash_is_repaired_without_blending_frames():
+    from h3ezstudio.seam import correct_overlap_flash
+    texture = torch.rand(48, 72, 1, generator=torch.Generator().manual_seed(43))*.12
+    texture = (.2 + torch.linspace(0, .45, 72)[None,:,None] + texture).expand(-1,-1,3)
+    previous = texture.repeat(2,1,1,1)
+    overlap = previous * 1.15
+    head = torch.stack([texture*g for g in (1.15,1.09,1.04,1,1,1,1,1)])
+    original = head.clone()
+    patch, report = correct_overlap_flash(previous, head, overlap)
+    assert report['method'] == 'overlap-flash'
+    assert len(patch) == 6 and torch.allclose(patch[0], texture, atol=1e-5)
+    assert torch.equal(head, original)
+    assert correct_overlap_flash(previous, head, previous) == (None, None)
+    assert correct_overlap_flash(previous, overlap[0].repeat(8,1,1,1), overlap) == (None, None)

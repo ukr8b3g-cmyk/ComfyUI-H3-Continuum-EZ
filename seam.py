@@ -6,6 +6,7 @@ uses reduced comparison frames and patches at most six images at their original 
 import math
 from dataclasses import replace
 import torch
+import torch.nn.functional as F
 from .vendor.continuum.v2.seam_guard import (
     _auto_rejection_reason, _boundary_metrics, _downsample_rgb, _luma,
     _seam_window_peak, apply_color_guard, apply_video_blend, choose_video_blend,
@@ -228,3 +229,133 @@ def correct_exposure_ramp(previous, current, overlap):
 def _exposure_window_peak(previous, head):
     frames = torch.cat((previous[-1:], head))
     return float(frames.diff(dim=0).abs().mean((1, 2, 3)).max())
+
+
+def correct_overlap_step(previous, current, overlap):
+    """Bridge the first retained frame when the decoded overlap carries a seam error."""
+    if len(previous) < 2 or len(overlap) < 2 or len(current) < HEAD_FRAMES:
+        return None, None
+    tail = previous[-2:]
+    head = current[:HEAD_FRAMES]
+    paired_shift = _stable_luma_shift(_analysis_rgb(tail), _analysis_rgb(overlap[-2:]))
+    if not paired_shift:
+        return None, None
+    first_step = float(_luma(_downsample_rgb(head[:1])).mean() - _luma(_downsample_rgb(tail[-1:])).mean())
+    if not .4 <= first_step / paired_shift <= 1.7:
+        return None, None
+    native_peak = _seam_window_peak(tail, head)
+    if _seam_window_peak(overlap[-2:], head) >= native_peak:
+        return None, None
+    before = _boundary_metrics(tail, head)
+    if not choose_video_blend(before):
+        return None, None
+    candidate, gain, bias, _ = apply_color_guard(tail, head)
+    if gain == 1.0 and not any(bias):
+        return None, None
+    # Estimate the first retained timestamp from its two neighbours. Keep half
+    # of the sampled frame through Continuum's single-frame cosine blend.
+    middle = torch.lerp(tail[-1:], candidate[1:2], .5)
+    candidate[:1] = apply_video_blend(middle, candidate[:1], blend_frames=1)
+    after = _boundary_metrics(tail, candidate)
+    peak = _seam_window_peak(tail, candidate)
+    improvement = before.score - after.score
+    reason = _auto_rejection_reason(before, after, improvement=improvement / max(before.score, 1e-12),
+                                    absolute_improvement=improvement,
+                                    native_window_peak=native_peak, candidate_window_peak=peak)
+    if reason is not None:
+        return None, None
+    return candidate[:3], dict(method='continuum-overlap-bridge', peak_before=native_peak,
+                               peak_after=peak, blend_frames=1, gain=gain, bias=list(bias))
+
+
+def _overlap_translation(luma):
+    """Estimate a shared offset in the two pairs at identical timestamps."""
+    detail = luma - F.avg_pool2d(luma[:, None], 5, stride=1, padding=2)[:, 0]
+    radius = 3
+    margin = radius + 2
+    height, width = detail.shape[-2:]
+    if min(height, width) <= 2 * margin:
+        return 0., 0.
+    source = detail[:2, margin:-margin, margin:-margin].flatten(1)
+    scores = []
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            target = detail[2:, margin+dy:height-margin+dy, margin+dx:width-margin+dx]
+            scores.append(F.cosine_similarity(source, target.flatten(1)))
+    scores = torch.stack(scores, dim=1).reshape(2, 2*radius+1, 2*radius+1)
+    best = scores.flatten(1).argmax(1).tolist()
+    if best[0] != best[1]:
+        return 0., 0.
+    y, x = divmod(best[0], scores.shape[-1])
+    if min(x, y) == 0 or max(x, y) == 2*radius:
+        return 0., 0.
+    peak = scores[:, y, x]
+    if float(peak.min()) < .45 or float((peak - scores[:, radius, radius]).min()) < .06:
+        return 0., 0.
+    score = scores.mean(0)
+    def offset(i, low, high):
+        # Parabolic refinement around the same interior peak in both pairs.
+        return i-radius + float(((high-low)/(2*(2*score[y,x]-low-high).clamp_min(1e-6))).clamp(-.5,.5))
+    return offset(x, score[y,x-1], score[y,x+1]), offset(y, score[y-1,x], score[y+1,x])
+
+
+def correct_overlap_flash(previous, current, overlap):
+    """Repair a short decoder pulse verified at two already-displayed timestamps."""
+    if min(len(previous), len(overlap)) < 2 or len(current) < 7:
+        return None, None
+    paired = _luma(torch.cat((_analysis_rgb(previous[-2:]), _analysis_rgb(overlap[-2:]))))
+    blocks = F.adaptive_avg_pool2d(paired, (6, 8)).flatten(1)
+    detail = blocks - blocks.mean(1, keepdim=True)
+    # Coarse spatial structure survives parallax that breaks fine tile matching.
+    if float(detail.std(1).min()) < .012 or float(F.cosine_similarity(detail[:2], detail[2:]).min()) < .96:
+        return None, None
+    difference = blocks[2:] - blocks[:2]
+    shift = float(difference.median())
+    if abs(shift) < .02 or float((difference * math.copysign(1, shift) > .004).float().mean(1).min()) < .8:
+        return None, None
+    head = current[:7]
+    means = _luma(_analysis_rgb(head)).mean((1, 2))
+    start = paired[1].mean()
+    step = float(means[0] - start)
+    if not .4 <= step/shift <= 1.7 or abs(float(means[-1]-start)) > abs(step)*.35:
+        return None, None
+
+    dx, dy = _overlap_translation(paired)
+    height, width = head.shape[1:3]
+    dx *= width / paired.shape[2]
+    dy *= height / paired.shape[1]
+    candidate = head[:6].clone()
+    for i in range(6):
+        fraction = 1 - i/6
+        # An integer translation preserves the original edge and frame time.
+        x, y = round(dx*fraction), round(dy*fraction)
+        if x or y:
+            xs = (torch.arange(width, device=head.device)+x).clamp(0,width-1)
+            ys = (torch.arange(height, device=head.device)+y).clamp(0,height-1)
+            candidate[i] = head[i][ys[:, None], xs]
+        target = torch.lerp(start, means[-1], (i+1)/7)
+        change = float(target-means[i])
+        if change*step < 0:
+            rgb = candidate[i,...,:3]
+            # As in the isolated exposure guard, change luma and retain chroma.
+            y_value = _luma(rgb).unsqueeze(-1)
+            gain_delta = change / max(float(y_value.mean()), 1e-6)
+            if not .8 <= 1+gain_delta <= 1.25:
+                return None, None
+            rgb.add_(y_value, alpha=gain_delta).clamp_(0, 1)
+    before, after = (_boundary_metrics(previous, frames) for frames in (head, candidate))
+    old_peak, new_peak = (_seam_window_peak(previous, frames) for frames in (head, candidate))
+    improvement = before.score - after.score
+    if _auto_rejection_reason(before, after, improvement=improvement/max(before.score, 1e-12),
+                              absolute_improvement=improvement, native_window_peak=old_peak,
+                              candidate_window_peak=new_peak) is not None:
+        return None, None
+    # Also check the handoff to untouched video beyond Auto's five-frame window.
+    original = _analysis_rgb(head)
+    patched = torch.cat((_analysis_rgb(candidate), original[-1:]))
+    prev = _analysis_rgb(previous[-1:])
+    if _exposure_window_peak(prev, patched) > _exposure_window_peak(prev, original):
+        return None, None
+    return candidate, dict(method='overlap-flash-translation' if dx or dy else 'overlap-flash',
+                               peak_before=old_peak, peak_after=new_peak,
+                               overlap_luma=shift, offset_x=dx, offset_y=dy)

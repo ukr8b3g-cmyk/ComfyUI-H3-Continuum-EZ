@@ -71,6 +71,9 @@ def test_no_tags_needed_and_original_text_is_untouched():
     assert 'preceding video context' not in rows[0]['prompt']
     assert 'preceding video context' in rows[1]['prompt']
     assert 'preceding video context' not in rows[2]['prompt']
+    assert 'detailed_description:\n[Shot 1]\n' in rows[0]['prompt']
+    assert 'detailed_description:\nContinue the scene from the preceding video context.\n' in rows[1]['prompt']
+    assert 'detailed_description:\n[Shot 1]\n' in rows[2]['prompt']
     assert rows[2]['picture_map'] == {'@R9':'<Picture 1>'}
     assert '<Picture 2>' not in rows[2]['prompt']
 
@@ -93,6 +96,7 @@ def test_text_only_keyframe_and_explicit_empty_reference_selection():
     rows = preview_prompts(normalize_plan(p))
     assert rows[0]['prompt'].startswith('For the target video, at 0.00 seconds')
     assert '0.00 seconds' not in rows[1]['prompt']
+    assert 'integrated_multimodal_description:\nContinue the scene from the preceding video context.\n' in rows[1]['prompt']
     assert rows[2]['prompt'].startswith('integrated_multimodal_description:')
     assert '<Picture' not in rows[2]['prompt']
     assert all(row['picture_map'] == {} for row in rows)
@@ -130,7 +134,7 @@ def test_complete_h3_prompt_is_not_wrapped_twice_and_unmentioned_images_are_boun
     p = make_plan()
     p['shots'] = p['shots'][:1]
     raw = ('subject_definitions:\nThe woman in @R2.\n\nsummary: [reference generation] A conversation.\n\n'
-           'retention_analysis: Keep her coat.\n\ndetailed_description: She says "こんばんは！"\n\n'
+           'retention_analysis: Keep her coat.\n\ndetailed_description:\n[Shot 1]\nShe says "こんばんは！"\n\n'
            'overall_soundscape: Wind.\n\nnon_diegetic_music: N/A')
     p['global_prompt'] = raw; p['shots'][0]['prompt'] = ''
     p['shots'][0]['refs'] = [2]

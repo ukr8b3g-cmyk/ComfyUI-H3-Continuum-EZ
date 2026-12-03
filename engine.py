@@ -31,7 +31,7 @@ from .vendor.continuum.v2.sampling import sample_chunk, latent_to_cpu, latent_fr
 from .vendor.continuum.v2.motion import choose_context_frames
 from .vendor.continuum.v2.seeds import derive_chunk_seed
 from .vendor.continuum.decode_base import decode_video, decode_audio
-from .seam import correct_boundary, correct_exposure_ramp, exposure_reference, TAIL_FRAMES
+from .seam import correct_boundary, correct_exposure_ramp, correct_overlap_step, correct_overlap_flash, exposure_reference, TAIL_FRAMES
 
 LOG = logging.getLogger('h3_continuum_ez')
 
@@ -188,7 +188,12 @@ def _decode_part(video_vae, latent, *, width, height, record, previous_tail, ref
         tail, exposure = previous_tail
         prefix, seam = correct_boundary(tail, part)
         if prefix is None and exposure is not None:
-            patch, diagnosis = correct_exposure_ramp(exposure, part, raw[max(0, trim - 2):trim])
+            overlap = raw[max(0, trim - 2):trim]
+            patch, diagnosis = correct_exposure_ramp(exposure, part, overlap)
+            if patch is None:
+                patch, diagnosis = correct_overlap_step(tail, part, overlap)
+            if patch is None:
+                patch, diagnosis = correct_overlap_flash(tail, part, overlap)
             if patch is not None:
                 prefix, seam = patch, diagnosis
         if prefix is not None:
@@ -201,7 +206,27 @@ def _decode_part(video_vae, latent, *, width, height, record, previous_tail, ref
     return part, (part[-TAIL_FRAMES:].clone().contiguous(), analysis)
 
 
-def _audio_window(audio_vae, latent, record, master):
+def _restore_audio_tail(previous, overlap, rate):
+    """Replace a collapsed decoder edge only when the same-time context has sound."""
+    probe = max(1, round(rate * .005))
+    count = 6 * probe
+    if min(previous.shape[-1], overlap.shape[-1]) < count:
+        return
+    tail, source = previous[..., -count:], overlap[..., -count:]
+    def rms(wave):
+        return float(wave.float().square().mean().sqrt())
+    level = rms(tail[..., :2*probe])
+    if level < .001 or rms(tail[..., -probe:]) > .05*level or rms(source[..., -probe:]) < .2*level:
+        return
+    # Crossfade before the dropout; copy the final 15 ms from the incoming
+    # decoder so its last sample is contiguous with the first retained sample.
+    fade = count // 2
+    weight = torch.linspace(0, 1, fade, dtype=tail.dtype, device=tail.device)
+    tail[..., :fade].lerp_(source[..., :fade], weight)
+    tail[..., fade:].copy_(source[..., fade:])
+
+
+def _audio_window(audio_vae, latent, record, master, previous_audio=None):
     start_frame, frames = record['start_frame'], record['frames']
     if master is not None:
         rate = master['sample_rate']
@@ -218,6 +243,8 @@ def _audio_window(audio_vae, latent, record, master):
     missing = wanted - wave_part.shape[-1]
     if missing > math_ceil_sample_tick(rate):
         raise RuntimeError('Decoded audio is shorter than its H3 frame grid allows')
+    if source_start and previous_audio is not None and previous_audio[0] == rate:
+        _restore_audio_tail(previous_audio[1], wav[..., :source_start], rate)
     return rate, torch.nn.functional.pad(wave_part, (0, missing)) if missing else wave_part
 
 
@@ -287,7 +314,8 @@ def _review_candidate(run, parts, geometry, sample, master, video_decoder, audio
     record = dict(raw['record'])
     images, _ = _decode_part(video_decoder, latent, width=width, height=height, record=record,
                              previous_tail=tail if g['transition'] != 'cut' else None)
-    rate, wave = _audio_window(audio_vae, latent, record, master)
+    previous_audio = (left_rate, left_wave) if left_wave is not None and g['transition'] != 'cut' else None
+    rate, wave = _audio_window(audio_vae, latent, record, master, previous_audio)
     preview = _review_proxy(run, images, rate, wave, start=g['start'], end=g['end'])
     join = None
     if left is not None and left_rate == rate:
@@ -428,7 +456,12 @@ def run_engine(*, model, clip, video_vae, audio_vae, sampler, sigmas,
             frames_out[g['start_frame']:g['start_frame']+g['frames']].copy_(part)
         # Imported audio is authoritative: do not decode/normalize discarded model audio.
         if audio_master is None:
-            rate, wave_part = _audio_window(audio_vae, latent, record, None)
+            previous_audio = None
+            if generated_audio is not None and g['transition'] != 'cut':
+                previous_start = round(parts[g['index']-1]['start_frame'] * audio_rate / FPS)
+                previous_stop = round(g['start_frame'] * audio_rate / FPS)
+                previous_audio = (audio_rate, generated_audio[..., previous_start:previous_stop])
+            rate, wave_part = _audio_window(audio_vae, latent, record, None, previous_audio)
             if audio_rate is None:
                 audio_rate = rate
                 shape = (1, wave_part.shape[1], round(total_frames*rate/FPS))

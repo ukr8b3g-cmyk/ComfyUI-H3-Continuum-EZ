@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.9
+
+- Preserve shot continuity by omitting the automatic shot heading on continuation parts.
+- Correct brief exposure and tracking jumps using matching overlap frames. Recover premature generated-audio tail dropouts from the next part’s overlap.
+- [FastH3 GPU measurements](docs/RELEASE_v0.13.9_VALIDATION_JA.md).
+
 ## 0.13.8
 
 - Show Continuum boundary diagnostics with **View Join** for saved candidate and accepted previews.

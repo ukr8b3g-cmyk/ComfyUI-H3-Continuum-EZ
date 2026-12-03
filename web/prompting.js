@@ -21,7 +21,7 @@ export function assemblePrompt(text,pictures,{hasFirst=false,continuing=false,la
   let detail=text;
   if(lastPicture)detail+=`\n\nAt the end of this segment, converge to the composition in ${lastPicture}.`;
   if(continuing)detail='Continue the scene from the preceding video context.\n\n'+detail;
-  detail='[Shot 1]\n'+detail;
+  else detail='[Shot 1]\n'+detail;
   const sound='overall_soundscape: Follow the ambience and sound instructions in the description.';
   const music='non_diegetic_music: Follow the background music instructions in the description.';
   if(!pictures.length){
